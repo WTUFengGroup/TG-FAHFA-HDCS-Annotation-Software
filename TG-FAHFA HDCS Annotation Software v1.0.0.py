@@ -21,9 +21,16 @@ from typing import Dict, List, Tuple, Any, Optional, Set, Sequence, Iterable
 APP_NAME = "TG-FAHFA HDCS Annotation Software"
 APP_VERSION = "1.0.0"
 APP_VERSION_TAG = f"v{APP_VERSION}"
+DEFAULT_RELATIVE_INTENSITY_CUTOFF_PCT = 0.1
 TARGET_HDCS_SCORE = 1.1
 DISPLAY_MIN_HDCS_SCORE = 1.0
-DISPLAY_MAX_HDCS_SCORE = 1.1
+DISPLAY_MAX_HDCS_SCORE = TARGET_HDCS_SCORE
+L4_ESTER_ION_COUNT = 2
+DISPLAY_SCORE_BY_L4_COUNT = {
+    0: DISPLAY_MIN_HDCS_SCORE,
+    1: 1.05,
+    L4_ESTER_ION_COUNT: DISPLAY_MAX_HDCS_SCORE,
+}
 NEP_ZERO_TOLERANCE = 1e-9
 
 
@@ -159,7 +166,15 @@ FRAGMENT_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     },
     "ead_sn2": {
         "type": "ead_sn2", "color": "#FF683A", "default_intensity": 10.0,
-        "is_key": False, "annotation_template": "[FA1+C2H2+Na]+", "offset": "c2h2",
+        "is_key": False, "annotation_template": "[{label}+C2H2+Na]+", "offset": "c2h2",
+    },
+    "ead_fa_adduct_c3h4": {
+        "type": "ead_fa_adduct_c3h4", "color": "#E54A5B", "default_intensity": 10.0,
+        "is_key": False, "annotation_template": "[{label}+C3H4+Na]+", "offset": "c3h4",
+    },
+    "ead_fa_adduct_c2h2o": {
+        "type": "ead_fa_adduct_c2h2o", "color": "#E54A5B", "default_intensity": 17.5,
+        "is_key": False, "annotation_template": "[{label}+C2H2O+Na]+", "offset": "c2h2o",
     },
     "ead_diagnostic_ester_high": {
         "type": "ead_diagnostic_ester", "color": "#FFC000", "default_intensity": 13.0,
@@ -185,7 +200,9 @@ FRAGMENT_LEVEL_DISPLAY_MAP = {
     "neutral_loss_branch": "L1",
     "neutral_loss_combined": "L1",
     "neutral_loss_fahfa": "L1",
-    "ead_sn2": "L1",
+    "ead_sn2": "L3",
+    "ead_fa_adduct_c3h4": "L3",
+    "ead_fa_adduct_c2h2o": "L3",
     "fahfa_precursor": "L2",
     "fa3_protonated": "L2",
     "ead_diagnostic": "L2",
@@ -215,7 +232,9 @@ HDCS_FRAGMENT_MAP: Dict[str, Dict[str, Any]] = {
     "neutral_loss_branch": {"level": 1, "group": None},
     "neutral_loss_combined": {"level": 1, "group": None},
     "neutral_loss_fahfa": {"level": 1, "group": None},
-    "ead_sn2": {"level": 1, "group": None},
+    "ead_sn2": {"level": 3, "group": None},
+    "ead_fa_adduct_c3h4": {"level": 3, "group": None},
+    "ead_fa_adduct_c2h2o": {"level": 3, "group": None},
     "fahfa_precursor": {"level": 2, "group": None},
     "fa3_protonated": {"level": 2, "group": None},
     "ead_diagnostic": {"level": 2, "group": None},
@@ -610,8 +629,9 @@ def remove_ester_position_from_common_name(common_name: str) -> str:
 
 
 def remove_ester_position_from_lipid_name(lipid_name: str) -> str:
-    """Change a FAHFA ``(9-O-...)`` label to ``(O-...)`` without touching FA numbers."""
-    return re.sub(r"\(\s*\d+\s*-\s*O\s*-", "(O-", str(lipid_name or ""), flags=re.I)
+    """Remove the FAHFA ester-position number from either lipid-name format."""
+    text = re.sub(r"\(\s*\d+\s*-\s*O\s*-", "(O-", str(lipid_name or ""), flags=re.I)
+    return remove_ester_position_from_common_name(text)
 
 
 def fa_canonical_sort_key(fa_name: str) -> Tuple[int, int, str]:
@@ -1330,7 +1350,7 @@ def dynamic_nnls_decompose(
     }
 
 
-def _matches_nnls_target(row: Dict[str, Any], target_score: float) -> bool:
+def _matches_final_score(row: Dict[str, Any], target_score: float) -> bool:
     """Match the raw, unrounded HDCS score, allowing only float noise."""
     score = float(row.get("final_score", 0.0))
     return math.isfinite(score) and math.isclose(
@@ -1348,22 +1368,27 @@ def _has_zero_nep(row: Dict[str, Any]) -> bool:
 
 def _is_nnls_eligible(row: Dict[str, Any], target_score: float) -> bool:
     """Tier I: NEP is zero and raw Final HDCS equals the NNLS target."""
-    return _has_zero_nep(row) and _matches_nnls_target(row, target_score)
+    return _has_zero_nep(row) and _matches_final_score(row, target_score)
 
 
-def _meets_display_threshold(
-    row: Dict[str, Any],
-    minimum_score: float,
-    maximum_score: float = DISPLAY_MAX_HDCS_SCORE,
-) -> bool:
-    """Tier I/II main list: NEP is zero and raw HDCS is in the range."""
-    score = float(row.get("final_score", 0.0))
-    return (
-        _has_zero_nep(row)
-        and math.isfinite(score)
-        and score >= minimum_score - 1e-6
-        and score <= maximum_score + 1e-6
-    )
+def _meets_display_requirements(row: Dict[str, Any]) -> bool:
+    """Require every L1–L3 ion and the HDCS score for the observed L4 count."""
+    target_score = DISPLAY_SCORE_BY_L4_COUNT.get(row["l4_position_specific_found_count"])
+    if (
+        target_score is None
+        or not _has_zero_nep(row)
+        or not _matches_final_score(row, target_score)
+    ):
+        return False
+
+    required_levels = {1, 2, 3}
+    matched_levels: Set[int] = set()
+    for ion in row["detected_ions"].values():
+        levels = required_levels.intersection(ion["levels"])
+        if levels and not ion["found"]:
+            return False
+        matched_levels.update(levels)
+    return matched_levels == required_levels
 
 
 def _requires_manual_review(row: Dict[str, Any]) -> bool:
@@ -1519,12 +1544,13 @@ def assign_display_ranks(
 def build_position_resolved_display_rows(
     rows: Sequence[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """Build one display row per supported position plus one unresolved group."""
+    """Show confirmed positions or, if none qualify, the lowest-score unresolved row."""
     families: Dict[Any, List[Dict[str, Any]]] = defaultdict(list)
     for row in rows:
         families[row["position_family_key"]].append(row)
 
     display_rows: List[Dict[str, Any]] = []
+    unresolved_index_by_name: Dict[str, int] = {}
     for family_rows in families.values():
         family_label = str(family_rows[0]["position_family"])
         all_positions = sorted({int(row["ester_pos"]) for row in family_rows})
@@ -1591,19 +1617,21 @@ def build_position_resolved_display_rows(
             )
             display_rows.append(display_row)
 
-        if unsupported_positions:
+        if unsupported_positions and not supported_positions:
             unresolved_rows = [
                 row for row in family_rows if int(row["ester_pos"]) in unsupported_positions
             ]
-            representative = max(
+            representative = min(
                 unresolved_rows,
                 key=lambda row: (
-                    float(row["base_score"]),
-                    float(row["wdic"]),
-                    -int(row["ester_pos"]),
+                    float(row["final_score"]),
+                    -float(row["wdic"]),
+                    int(row["ester_pos"]),
                 ),
             )
-            display_base_score = max(float(row["base_score"]) for row in unresolved_rows)
+            display_base_score = float(representative["base_score"])
+            display_l4_score = float(representative["l4_score"])
+            display_final_score = float(representative["final_score"])
             display_nnls_contribution = sum(
                 float(row.get("nnls_contribution", 0.0)) for row in unresolved_rows
             )
@@ -1634,16 +1662,22 @@ def build_position_resolved_display_rows(
                     "family_candidate_keys": family_candidate_keys,
                     "family_size": len(family_rows),
                     "display_base_score": display_base_score,
-                    "display_l4_score": 0.0,
-                    "display_final_score": display_base_score,
-                    "display_score": display_base_score,
+                    "display_l4_score": display_l4_score,
+                    "display_final_score": display_final_score,
+                    "display_score": display_final_score,
                     "display_nnls_contribution": float(display_nnls_contribution),
                     "display_family_sort_key": family_sort_key,
                     "display_within_family_order": (1, 0.0, 10**9),
                     "wdic_pass": any(bool(row.get("wdic_pass")) for row in unresolved_rows),
                 }
             )
-            display_rows.append(display_row)
+            name = display_row["reported_lipid_name"]
+            previous_index = unresolved_index_by_name.get(name)
+            if previous_index is None:
+                unresolved_index_by_name[name] = len(display_rows)
+                display_rows.append(display_row)
+            elif display_final_score < get_display_score(display_rows[previous_index]):
+                display_rows[previous_index] = display_row
 
     for original_order, row in enumerate(display_rows):
         row["display_original_order"] = original_order
@@ -1759,15 +1793,16 @@ def score_dynamic_hdcs_spectrum(
             ion for ion in position_specific_l4 if ion.get("found", False)
         ]
         eligible_for_l4 = bool(row["wdic_pass"])
+        # A position needs both ester ions even if one ion is shared or unavailable.
         l4_score = (
             config.l4_bonus_max
             * len(found_position_specific_l4)
-            / len(position_specific_l4)
-            if eligible_for_l4 and position_specific_l4
+            / L4_ESTER_ION_COUNT
+            if eligible_for_l4
             else 0.0
         )
         position_supported = bool(
-            eligible_for_l4 and len(found_position_specific_l4) >= 1
+            eligible_for_l4 and len(found_position_specific_l4) == L4_ESTER_ION_COUNT
         )
         row.update(
             {
@@ -1822,13 +1857,12 @@ def score_dynamic_hdcs_spectrum(
         if opposing in mixture.get("sn_groups", {}):
             row["contradictory_evidence"] = mixture["sn_groups"][opposing]
 
-    qualified_rows = [
-        row for row in rows
-        if _is_nnls_eligible(row, config.nnls_min_final_score)
-    ]
     display_qualified_rows = [
-        row for row in rows
-        if _meets_display_threshold(row, DISPLAY_MIN_HDCS_SCORE)
+        row for row in rows if _meets_display_requirements(row)
+    ]
+    qualified_rows = [
+        row for row in display_qualified_rows
+        if _is_nnls_eligible(row, config.nnls_min_final_score)
     ]
     nnls_candidates = _select_dynamic_nnls_candidates(
         candidates, qualified_rows, config.nnls_min_final_score
@@ -1847,7 +1881,7 @@ def score_dynamic_hdcs_spectrum(
             warnings.append(f"NNLS unavailable: {exc}")
     elif config.nnls_enabled:
         warnings.append(
-            "NNLS not run: no candidate has raw NEP = 0 and Final HDCS Score 1.1."
+            "NNLS not run: no candidate has complete L1–L3 evidence and Final HDCS Score 1.10."
         )
     coefficients = dict(nnls_result.get("coefficients", {})) if nnls_result else {}
     group_coefficients = {
@@ -1871,9 +1905,6 @@ def score_dynamic_hdcs_spectrum(
     if not mixture_candidates and mixture.get("is_mixed"):
         mixture_candidates = [row["candidate_key"] for row in qualified_rows[:2]]
     result_by_key = {row["candidate_key"]: row for row in rows}
-    # GUI/export display and NNLS use deliberately different candidate spaces:
-    # Tier I/II main list: NEP == 0 and 1.0 <= raw HDCS <= 1.1.
-    # Tier I NNLS: NEP == 0 and raw HDCS == 1.1.
     display_candidate_rows = build_position_resolved_display_rows(display_qualified_rows)
     group_display_ids: Dict[str, Set[str]] = defaultdict(set)
     for display_row in display_candidate_rows:
@@ -2603,31 +2634,48 @@ def filter_spectrum_by_manual_sn(
     spectrum: pd.DataFrame,
     noise: float,
     sn_threshold: float,
+    relative_cutoff_pct: float = DEFAULT_RELATIVE_INTENSITY_CUTOFF_PCT,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
-    """Apply the authoritative manual Noise/S/N filter without mutating input data."""
+    """Apply manual S/N AND a percentage of the valid unfiltered base peak.
+
+    Raw intensity and the original manual calculated S/N are preserved. Both
+    this function and the GUI default to 0.1 (%); pass zero explicitly to use
+    the original manual-S/N-only spectrum filter.
+    """
     if spectrum is None or spectrum.empty:
         raise ValueError("Experimental spectrum is empty.")
     if not math.isfinite(noise) or noise <= 0:
         raise ValueError("Noise must be greater than 0.")
     if not math.isfinite(sn_threshold) or sn_threshold < 0:
         raise ValueError("S/N threshold cannot be negative.")
+    if not math.isfinite(relative_cutoff_pct) or not 0 <= relative_cutoff_pct <= 100:
+        raise ValueError("Relative intensity cutoff must be between 0 and 100 (% of base peak).")
     if "mz" not in spectrum.columns or "intensity" not in spectrum.columns:
         raise ValueError("Experimental spectrum requires m/z and intensity columns.")
 
     working = spectrum.copy()
     working["mz"] = pd.to_numeric(working["mz"], errors="coerce")
     working["intensity"] = pd.to_numeric(working["intensity"], errors="coerce")
-    working = working.dropna(subset=["mz", "intensity"]).copy()
-    working = working[working["intensity"] >= 0].copy()
+    working = working.loc[
+        np.isfinite(working["mz"]) & (working["mz"] > 0)
+        & np.isfinite(working["intensity"]) & (working["intensity"] >= 0)
+    ].copy()
     if working.empty:
         raise ValueError("No valid m/z-intensity peaks were found.")
 
-    # Manual Noise/S/N mode is authoritative for this analysis.
+    base_peak_intensity = float(working["intensity"].max())
+    if base_peak_intensity <= 0:
+        raise ValueError("The spectrum has no positive intensity base peak.")
     working["calculated_sn"] = working["intensity"] / noise
     working["sn_value"] = working["calculated_sn"]
+    working["relative_intensity_pct"] = working["intensity"] / base_peak_intensity * 100.0
     original_peak_count = len(working)
-    minimum_intensity = noise * sn_threshold
-    retained = working[working["calculated_sn"] >= sn_threshold].copy()
+    sn_minimum_intensity = noise * sn_threshold
+    relative_minimum_intensity = base_peak_intensity * relative_cutoff_pct / 100.0
+    minimum_intensity = max(sn_minimum_intensity, relative_minimum_intensity)
+    sn_pass = working["calculated_sn"] >= sn_threshold
+    relative_pass = working["intensity"] >= relative_minimum_intensity
+    retained = working.loc[sn_pass & relative_pass].copy()
     retained = retained.sort_values("mz").reset_index(drop=True)
     retained_peak_count = len(retained)
     stats = {
@@ -2636,6 +2684,13 @@ def filter_spectrum_by_manual_sn(
         "removed_peak_count": int(original_peak_count - retained_peak_count),
         "noise": float(noise),
         "sn_threshold": float(sn_threshold),
+        "filter_mode": "manual_sn_and_base_peak_relative_intensity",
+        "relative_intensity_cutoff_pct": float(relative_cutoff_pct),
+        "base_peak_intensity": base_peak_intensity,
+        "sn_minimum_intensity": float(sn_minimum_intensity),
+        "relative_minimum_intensity": float(relative_minimum_intensity),
+        "sn_pass_peak_count": int(sn_pass.sum()),
+        "relative_pass_peak_count": int(relative_pass.sum()),
         "minimum_intensity": float(minimum_intensity),
     }
     return retained, stats
@@ -3258,21 +3313,38 @@ class TGFAHFASpectrumGenerator:
                     )
                 )
 
-            if fahfa_chain['sn'] == 'sn1':
-                sn2_chain = next((c for c in regular_chains if c.get('sn') == 'sn2'), None)
-                if sn2_chain:
-                    sn2_formula = {
-                        'C': sn2_chain['info']['C'] + 2,
-                        'H': sn2_chain['info']['H'] + 2,
-                        'O': sn2_chain['info']['O'],
+            # Ordinary FA chains follow the same glycerol-position rule:
+            # sn-2 gives a C2H2 singlet; sn-1/3 gives a C3H4/C2H2O doublet.
+            # These are all L3 ions. Their group stays unset because the
+            # existing sn mixture groups describe the FAHFA position only.
+            fa_additions = {
+                'ead_sn2': {'C': 2, 'H': 2, 'O': 0},
+                'ead_fa_adduct_c3h4': {'C': 3, 'H': 4, 'O': 0},
+                'ead_fa_adduct_c2h2o': {'C': 2, 'H': 2, 'O': 1},
+            }
+            for chain in regular_chains:
+                fragment_keys = (
+                    ('ead_sn2',) if chain['sn'] == 'sn2'
+                    else ('ead_fa_adduct_c3h4', 'ead_fa_adduct_c2h2o')
+                )
+                for fragment_key in fragment_keys:
+                    addition = fa_additions[fragment_key]
+                    fa_formula = {
+                        'C': chain['info']['C'] + addition['C'],
+                        'H': chain['info']['H'] + addition['H'],
+                        'O': chain['info']['O'] + addition['O'],
                         'Na': 1,
                     }
-                    peaks.append(self._make_fragment_peak(
-                        'ead_sn2',
-                        sn2_chain['mass'] + self.ead_offsets['c2h2'] + (self.na_mass - ELECTRON_MASS),
-                        smiles=ion_smiles(sn2_chain['atom_set']), atom_set=sn2_chain['atom_set'],
-                        structure_edit='ead:c2h2', formula=self._formula_to_string(sn2_formula),
-                    ))
+                    offset_key = FRAGMENT_DEFINITIONS[fragment_key]['offset']
+                    peak = self._make_fragment_peak(
+                        fragment_key,
+                        chain['mass'] + self.ead_offsets[offset_key] + (self.na_mass - ELECTRON_MASS),
+                        label=chain['annot_label'],
+                        smiles=ion_smiles(chain['atom_set']), atom_set=chain['atom_set'],
+                        structure_edit=f'ead:{offset_key}', formula=self._formula_to_string(fa_formula),
+                    )
+                    peak['formula_dict'] = dict(fa_formula)
+                    peaks.append(peak)
 
             if fahfa_branch_ester_group:
                 c_att = fahfa_branch_ester_group['C_attached']
@@ -3493,13 +3565,17 @@ class IntegratedApp(tk.Tk):
         self._preview_window: Optional[tk.Toplevel] = None
         self.mz_var = tk.StringVar()
         self.status_var = tk.StringVar(value="Ready.")
-        self.effective_cutoff_var = tk.StringVar(value="Effective intensity cutoff: 75")
+        self.effective_cutoff_var = tk.StringVar(value=f"Filter: S/N ≥ 5 AND intensity ≥ {DEFAULT_RELATIVE_INTENSITY_CUTOFF_PCT:g}% of Imax")
         self._hdcs_info_resize_after_id: Optional[str] = None
         self._hdcs_summary_resize_after_id: Optional[str] = None
+        self._main_pane_ratio = 0.46
+        self._main_pane_dragging = False
+        self._main_pane_resize_after_id: Optional[str] = None
         self.hdcs_param_vars: Dict[str, Any] = {
             "ppm": tk.StringVar(value="20"),
             "noise": tk.StringVar(value="15"),
             "sn_threshold": tk.StringVar(value="5"),
+            "relative_cutoff": tk.StringVar(value=str(DEFAULT_RELATIVE_INTENSITY_CUTOFF_PCT)),
             "l1": tk.StringVar(value="150"),
             "l2": tk.StringVar(value="150"),
             "l3": tk.StringVar(value="150"),
@@ -3528,6 +3604,7 @@ class IntegratedApp(tk.Tk):
         for attribute in (
             "_hdcs_info_resize_after_id",
             "_hdcs_summary_resize_after_id",
+            "_main_pane_resize_after_id",
         ):
             callback_id = getattr(self, attribute, None)
             if callback_id is not None:
@@ -3569,14 +3646,13 @@ class IntegratedApp(tk.Tk):
         
         # ================= Left Panel =================
         left_frame = ttk.Frame(self.paned)
-        self.paned.add(left_frame, weight=2)
+        self.paned.add(left_frame, weight=46)
 
-        # Fill the complete left panel with a 40:60 split between the
-        # input/parameter section and the candidate section.
+        # Keep all input controls visible; give remaining height to candidates.
         left_layout = ttk.Frame(left_frame)
         left_layout.pack(fill=tk.BOTH, expand=True)
-        left_layout.rowconfigure(0, weight=4, uniform="left_panel_split")
-        left_layout.rowconfigure(1, weight=6, uniform="left_panel_split")
+        left_layout.rowconfigure(0, weight=0)
+        left_layout.rowconfigure(1, weight=1)
         left_layout.columnconfigure(0, weight=1)
         left_top_frame = ttk.Frame(left_layout)
         left_top_frame.grid(row=0, column=0, sticky="nsew")
@@ -3602,6 +3678,7 @@ class IntegratedApp(tk.Tk):
             ("ppm tolerance", "ppm"),
             ("Noise", "noise"),
             ("S/N threshold", "sn_threshold"),
+            ("Relative intensity (%)", "relative_cutoff"),
             ("L1 threshold", "l1"),
             ("L2 threshold", "l2"),
             ("L3 threshold", "l3"),
@@ -3615,12 +3692,16 @@ class IntegratedApp(tk.Tk):
             entry.grid(
                 row=row_index, column=1, sticky="ew", pady=1
             )
-            if key in {"noise", "sn_threshold"}:
+            if key in {"noise", "sn_threshold", "relative_cutoff"}:
                 entry.bind("<KeyRelease>", self._update_effective_cutoff_preview)
                 entry.bind("<FocusOut>", self._update_effective_cutoff_preview)
         parameters.columnconfigure(1, weight=1, minsize=120)
         for row_index in range(len(parameter_fields)):
             parameters.rowconfigure(row_index, weight=1, uniform="parameter_row")
+        for key in ("noise", "sn_threshold", "relative_cutoff"):
+            self.hdcs_param_vars[key].trace_add(
+                "write", lambda *_: self._update_effective_cutoff_preview()
+            )
 
         action_frame = ttk.Frame(left_top_frame)
         action_frame.pack(fill=tk.X, pady=(0, 5))
@@ -3636,15 +3717,6 @@ class IntegratedApp(tk.Tk):
         )
         self.export_button.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(5, 0))
 
-        main_status_label = ttk.Label(
-            left_top_frame,
-            textvariable=self.status_var,
-            foreground="#334155",
-            anchor="w",
-            justify="left",
-        )
-        main_status_label.pack(fill=tk.X, pady=(0, 5))
-        self._bind_responsive_wrap(main_status_label, left_top_frame, minimum=140)
         ttk.Label(
             left_candidate_frame,
             text="Candidate Isomer Results:",
@@ -3712,7 +3784,10 @@ class IntegratedApp(tk.Tk):
         
         # ================= Right Panel =================
         right_frame = ttk.Frame(self.paned)
-        self.paned.add(right_frame, weight=3)
+        self.paned.add(right_frame, weight=54)
+        self.paned.bind("<Configure>", self._initialize_pane_split, add="+")
+        self.paned.bind("<ButtonPress-1>", self._begin_pane_drag, add="+")
+        self.paned.bind("<ButtonRelease-1>", self._remember_pane_split, add="+")
 
         self.right_notebook = ttk.Notebook(right_frame)
         self.right_notebook.pack(fill=tk.BOTH, expand=True)
@@ -3968,16 +4043,40 @@ class IntegratedApp(tk.Tk):
         diagnostic_frame.rowconfigure(0, weight=1)
         diagnostic_frame.columnconfigure(0, weight=1)
 
+    def _initialize_pane_split(self, event=None) -> None:
+        """Apply the initial or user-selected ratio after native pane layout."""
+        if self._main_pane_dragging or len(self.paned.panes()) != 2:
+            return
+        if self._main_pane_resize_after_id is not None:
+            self.after_cancel(self._main_pane_resize_after_id)
+        self._main_pane_resize_after_id = self.after_idle(self._apply_pane_split)
+
+    def _apply_pane_split(self) -> None:
+        self._main_pane_resize_after_id = None
+        if not self._main_pane_dragging and self.paned.winfo_width() > 1:
+            self.paned.sashpos(0, round(self.paned.winfo_width() * self._main_pane_ratio))
+
+    def _begin_pane_drag(self, event=None) -> None:
+        self._main_pane_dragging = True
+
+    def _remember_pane_split(self, event=None) -> None:
+        """Use the user's chosen divider ratio when the window is resized."""
+        self._main_pane_dragging = False
+        width = self.paned.winfo_width()
+        if len(self.paned.panes()) != 2 or width <= 1:
+            return
+        self._main_pane_ratio = self.paned.sashpos(0) / width
+
     def _configure_displayed_candidate_columns(self) -> None:
         """Set resizable defaults once; refresh and sorting must not reset them."""
         column_options = {
-            "structure": (210, 120),
-            "sn1": (62, 45),
-            "sn2": (62, 45),
-            "sn3": (62, 45),
-            "rank": (52, 40),
-            "score": (88, 60),
-            "nnls": (115, 75),
+            "structure": (210, 140),
+            "sn1": (120, 70),
+            "sn2": (120, 70),
+            "sn3": (50, 45),
+            "rank": (44, 40),
+            "score": (78, 60),
+            "nnls": (90, 75),
         }
         for column, (width, minwidth) in column_options.items():
             self.tree_left.column(
@@ -4071,31 +4170,34 @@ class IntegratedApp(tk.Tk):
 
     def _update_effective_cutoff_preview(self, event=None) -> None:
         try:
-            noise = float(self.hdcs_param_vars["noise"].get())
-            sn_threshold = float(self.hdcs_param_vars["sn_threshold"].get())
-            if (
-                math.isfinite(noise) and noise > 0
-                and math.isfinite(sn_threshold) and sn_threshold >= 0
-            ):
-                self.effective_cutoff_var.set(
-                    f"Effective intensity cutoff: {noise * sn_threshold:g}"
-                )
-                return
+            noise, sn_threshold, relative_cutoff = self._get_spectrum_filter_config()
+            sn_cutoff = noise * sn_threshold
+            text = f"S/N raw cutoff: {sn_cutoff:g}; relative: {relative_cutoff:g}% of Imax."
+            if not self.raw_spec_df.empty:
+                base = float(self.raw_spec_df["intensity"].max())
+                relative_raw = base * relative_cutoff / 100.0
+                cutoff = max(sn_cutoff, relative_raw)
+                text = f"Raw cutoff: max({sn_cutoff:g}, {relative_raw:g}) = {cutoff:g}; Imax = {base:g}."
+            self.effective_cutoff_var.set(text)
+            return
         except (TypeError, ValueError):
             pass
-        self.effective_cutoff_var.set("Effective intensity cutoff: invalid parameters")
+        self.effective_cutoff_var.set("Invalid Noise, S/N or relative intensity (0–100%) setting.")
 
-    def _get_spectrum_filter_config(self) -> Tuple[float, float]:
+    def _get_spectrum_filter_config(self) -> Tuple[float, float, float]:
         try:
             noise = float(self.hdcs_param_vars["noise"].get())
             sn_threshold = float(self.hdcs_param_vars["sn_threshold"].get())
+            relative_cutoff = float(self.hdcs_param_vars["relative_cutoff"].get())
         except (TypeError, ValueError) as exc:
-            raise ValueError("Noise and S/N threshold must be valid numbers.") from exc
+            raise ValueError("Noise, S/N and relative intensity must be valid numbers.") from exc
         if not math.isfinite(noise) or noise <= 0:
             raise ValueError("Noise must be greater than 0.")
         if not math.isfinite(sn_threshold) or sn_threshold < 0:
             raise ValueError("S/N threshold cannot be negative.")
-        return noise, sn_threshold
+        if not math.isfinite(relative_cutoff) or not 0 <= relative_cutoff <= 100:
+            raise ValueError("Relative intensity cutoff must be between 0 and 100 (% of base peak).")
+        return noise, sn_threshold, relative_cutoff
 
     def _get_hdcs_config(self) -> HDCSConfig:
         try:
@@ -4112,11 +4214,10 @@ class IntegratedApp(tk.Tk):
             )
         except (TypeError, ValueError) as exc:
             raise ValueError("HDCS parameters must be valid numbers") from exc
-        if config.ppm_tolerance <= 0 or min(
-            config.l1_threshold, config.l2_threshold, config.l3_threshold,
-            config.l4_threshold,
-        ) < 0:
-            raise ValueError("ppm must be positive and thresholds cannot be negative")
+        thresholds = (config.l1_threshold, config.l2_threshold, config.l3_threshold, config.l4_threshold)
+        if (not math.isfinite(config.ppm_tolerance) or config.ppm_tolerance <= 0
+                or any(not math.isfinite(value) or value < 0 for value in thresholds)):
+            raise ValueError("ppm must be finite and positive; L1–L4 thresholds must be finite and nonnegative")
         return config
 
     @staticmethod
@@ -4785,6 +4886,7 @@ class IntegratedApp(tk.Tk):
         self.raw_spec_df = pd.DataFrame()
         self.current_spec_df = pd.DataFrame()
         self.spectrum_filter_stats = {}
+        self._update_effective_cutoff_preview()
         self.parent_mz_exp = 0.0
         self.candidates_df = pd.DataFrame()
         self.predicted_peaks = []
@@ -5167,13 +5269,14 @@ class IntegratedApp(tk.Tk):
             self.parent_mz_exp = parent_mz_exp
             self.mz_var.set(f"{parent_mz_exp:.4f}")
 
-            noise, sn_threshold = self._get_spectrum_filter_config()
+            noise, sn_threshold, relative_cutoff = self._get_spectrum_filter_config()
             hdcs_config = self._get_hdcs_config()
             self._update_effective_cutoff_preview()
-            self.status_var.set("Applying Noise/S/N filter...")
+            self.status_var.set("Applying Noise/S/N and relative intensity filters...")
             self.update_idletasks()
             spec, filter_stats = filter_spectrum_by_manual_sn(
-                raw_spec, noise=noise, sn_threshold=sn_threshold
+                raw_spec, noise=noise, sn_threshold=sn_threshold,
+                relative_cutoff_pct=relative_cutoff,
             )
             self.spectrum_filter_stats = dict(filter_stats)
             retained_source_rows = set(
@@ -5184,7 +5287,7 @@ class IntegratedApp(tk.Tk):
             if parent_source_row not in retained_source_rows:
                 raise ValueError(
                     "The highest-intensity precursor peak did not pass the current "
-                    "Noise/S/N filter.\n\nPlease check the Noise and S/N threshold settings."
+                    "combined filter.\n\nPlease check Noise, S/N and relative intensity settings."
                 )
             self.current_spec_df = spec.copy()
 
@@ -5273,7 +5376,10 @@ class IntegratedApp(tk.Tk):
                 self._candidate_ranks[index] = int(result["rank"])
             warning_count = len(self._collect_export_warnings())
             displayed_count = len(self.display_candidate_rows)
-            self._last_completed_status = "Completed"
+            self._last_completed_status = (
+                f"Completed | peaks {filter_stats['original_peak_count']} → "
+                f"{filter_stats['retained_peak_count']} | relative cutoff {relative_cutoff:g}%"
+            )
             self.analysis_completion_time = datetime.now().isoformat(timespec="seconds")
             self.run_context = {
                 "input_file": os.path.abspath(csv_file),
@@ -5308,7 +5414,12 @@ class IntegratedApp(tk.Tk):
                 "warning_count": int(warning_count),
                 "noise": float(noise),
                 "sn_threshold": float(sn_threshold),
-                "effective_intensity_cutoff": float(noise * sn_threshold),
+                "filter_mode": filter_stats["filter_mode"],
+                "relative_intensity_cutoff_pct": float(relative_cutoff),
+                "base_peak_intensity": filter_stats["base_peak_intensity"],
+                "sn_intensity_cutoff": filter_stats["sn_minimum_intensity"],
+                "relative_intensity_cutoff": filter_stats["relative_minimum_intensity"],
+                "effective_intensity_cutoff": filter_stats["minimum_intensity"],
                 "hdcs_config": to_json_safe(vars(hdcs_config)),
             }
             self.analysis_completed = True
@@ -5352,6 +5463,11 @@ class IntegratedApp(tk.Tk):
             ("Removed peak count", context.get("removed_peak_count", 0)),
             ("Noise", context.get("noise")),
             ("S/N threshold", context.get("sn_threshold")),
+            ("Filter mode", context.get("filter_mode")),
+            ("Relative intensity cutoff (%)", context.get("relative_intensity_cutoff_pct")),
+            ("Base peak intensity", context.get("base_peak_intensity")),
+            ("S/N raw intensity cutoff", context.get("sn_intensity_cutoff")),
+            ("Relative raw intensity cutoff", context.get("relative_intensity_cutoff")),
             ("Effective intensity cutoff", context.get("effective_intensity_cutoff")),
             ("Raw candidate count", context.get("candidate_count", 0)),
             ("Display candidate count", context.get("display_candidate_count", 0)),
@@ -5376,15 +5492,19 @@ class IntegratedApp(tk.Tk):
             ("ppm tolerance", config.get("ppm_tolerance"), "Experimental/theoretical ion matching tolerance"),
             ("Noise", self.run_context.get("noise"), "Manual baseline noise"),
             ("S/N threshold", self.run_context.get("sn_threshold"), "Manual calculated S/N cutoff"),
-            ("Effective intensity cutoff", self.run_context.get("effective_intensity_cutoff"), "Noise × S/N threshold"),
+            ("Relative intensity cutoff (%)", self.run_context.get("relative_intensity_cutoff_pct"), "Percentage of the maximum intensity in the valid unfiltered spectrum"),
+            ("Base peak intensity", self.run_context.get("base_peak_intensity"), "Imax before either filter"),
+            ("S/N raw intensity cutoff", self.run_context.get("sn_intensity_cutoff"), "Noise × S/N threshold"),
+            ("Relative raw intensity cutoff", self.run_context.get("relative_intensity_cutoff"), "Imax × relative intensity (%) / 100"),
+            ("Effective intensity cutoff", self.run_context.get("effective_intensity_cutoff"), "max(Noise × S/N threshold, relative raw cutoff); L1–L4 thresholds apply afterwards"),
             ("L1 threshold", config.get("l1_threshold"), "Raw intensity threshold for L1"),
             ("L2 threshold", config.get("l2_threshold"), "Raw intensity threshold for L2"),
             ("L3 threshold", config.get("l3_threshold"), "Raw intensity threshold for L3"),
             ("L4 threshold", config.get("l4_threshold"), "Raw intensity threshold for L4"),
-            ("NNLS target Final HDCS", config.get("nnls_min_final_score"), "Only raw NEP = 0 and HDCS = 1.1 candidates enter NNLS"),
+            ("NNLS target Final HDCS", config.get("nnls_min_final_score"), "Requires complete L1–L3 evidence and both position-specific L4 ions"),
             ("NNLS enabled", config.get("nnls_enabled"), "Fit all distinguishable Tier I fingerprints"),
             ("Mixture detection enabled", config.get("mixture_detection_enabled"), "Enable dynamic mixture evidence detection"),
-            ("Candidate display rule", "Raw NEP = 0 and 1.0 <= HDCS <= 1.1", "Main GUI/export list contains Tier I and Tier II candidates"),
+            ("Candidate display rule", "All L1–L3 ions detected", "HDCS 1.10, 1.05 and 1.00 correspond to 2, 1 and 0 position-specific L4 ions. A 1.10 candidate hides unresolved rows in the same position family."),
             ("Manual review rule", "Raw NEP > 0", "Tier III candidates are excluded from the main list and NNLS"),
             ("L1 weight", level_weights.get(1, level_weights.get("1")), "WDIC/NEP L1 weight"),
             ("L2 weight", level_weights.get(2, level_weights.get("2")), "WDIC/NEP L2 weight"),
@@ -5427,6 +5547,8 @@ class IntegratedApp(tk.Tk):
             candidate = self.hdcs_candidates.get(candidate_key, {})
             sn_chains = list(candidate.get("sn_chains", ("", "", "")))
             sn_chains += [""] * (3 - len(sn_chains))
+            if not result.get("ester_position_confirmed", False):
+                sn_chains = [remove_ester_position_from_lipid_name(chain) for chain in sn_chains]
             records.append(
                 {
                     "Display_ID": result.get("display_id"),
@@ -5523,6 +5645,8 @@ class IntegratedApp(tk.Tk):
 
     def _build_diagnostic_ions_dataframe(self) -> pd.DataFrame:
         """Export every bottom-level candidate/observable diagnostic-ion match."""
+        filter_cutoff = float(self.run_context.get("effective_intensity_cutoff", 0.0))
+        base = float(self.run_context.get("base_peak_intensity", 0.0))
         display_map = self._candidate_display_id_map()
         display_type_map = {
             str(row.get("display_id")): str(row.get("display_type", ""))
@@ -5561,6 +5685,10 @@ class IntegratedApp(tk.Tk):
                         "ppm_Error": ion.get("ppm_error", ion.get("ppm_err")) if found else None,
                         "Experimental_Intensity": ion.get("intensity") if found else None,
                         "Threshold": ion.get("threshold"),
+                        "Relative_Intensity_Pct": float(ion["intensity"]) / base * 100.0 if found and base > 0 else None,
+                        "Relative_Cutoff_Pct": self.run_context.get("relative_intensity_cutoff_pct"),
+                        "Spectrum_Filter_Cutoff": filter_cutoff,
+                        "Effective_Intensity_Threshold": max(filter_cutoff, float(ion.get("threshold", 0.0))),
                         "Found": found,
                         "Group": ion.get("group"),
                         "Groups": _export_join(ion.get("groups", [])),
@@ -5837,6 +5965,7 @@ class IntegratedApp(tk.Tk):
     def _build_experimental_spectrum_dataframe(self) -> pd.DataFrame:
         """Export all valid mapped peaks with filtering and match traceability."""
         noise = float(self.run_context.get("noise", 1.0))
+        base = float(self.run_context.get("base_peak_intensity", 0.0))
         valid = self.raw_spec_df.copy()
         retained_rows = set(
             pd.to_numeric(self.current_spec_df.get("source_row"), errors="coerce")
@@ -5862,6 +5991,10 @@ class IntegratedApp(tk.Tk):
                     "Source_Row": source_row, "m/z": mz,
                     "Raw_Intensity": float(peak["intensity"]),
                     "Calculated_S/N": float(peak["intensity"]) / noise,
+                    "Relative_Intensity_Pct": float(peak["intensity"]) / base * 100.0 if base > 0 else None,
+                    "Relative_Cutoff_Pct": self.run_context.get("relative_intensity_cutoff_pct"),
+                    "Pass_S_N_Filter": float(peak["intensity"]) / noise >= float(self.run_context.get("sn_threshold", 0.0)),
+                    "Pass_Relative_Filter": float(peak["intensity"]) >= float(self.run_context.get("relative_intensity_cutoff", 0.0)),
                     "Retained_After_Filter": source_row in retained_rows,
                     "Precursor_Peak": (
                         source_row
@@ -5938,6 +6071,12 @@ class IntegratedApp(tk.Tk):
                 "spectrum_filter": {
                     "noise": self.run_context.get("noise"),
                     "sn_threshold": self.run_context.get("sn_threshold"),
+                    "mode": self.run_context.get("filter_mode"),
+                    "relative_intensity_cutoff_pct": self.run_context.get("relative_intensity_cutoff_pct"),
+                    "base_peak_intensity": self.run_context.get("base_peak_intensity"),
+                    "sn_intensity_cutoff": self.run_context.get("sn_intensity_cutoff"),
+                    "relative_intensity_cutoff": self.run_context.get("relative_intensity_cutoff"),
+                    "comparison": "calculated S/N >= threshold AND intensity >= Imax * relative_cutoff_pct / 100",
                     "effective_intensity_cutoff": self.run_context.get("effective_intensity_cutoff"),
                 },
                 "hdcs": {
@@ -6099,6 +6238,13 @@ class IntegratedApp(tk.Tk):
             "Precursor selection method: Highest-intensity peak",
             f"Precursor m/z: {self.run_context.get('precursor_mz', '')}",
             f"Precursor intensity: {self.run_context.get('precursor_intensity', '')}",
+            f"Noise: {self.run_context.get('noise', '')}",
+            f"Manual S/N threshold: {self.run_context.get('sn_threshold', '')}",
+            f"Relative intensity cutoff (%): {self.run_context.get('relative_intensity_cutoff_pct', '')}",
+            f"Base peak intensity: {self.run_context.get('base_peak_intensity', '')}",
+            f"S/N raw intensity cutoff: {self.run_context.get('sn_intensity_cutoff', '')}",
+            f"Relative raw intensity cutoff: {self.run_context.get('relative_intensity_cutoff', '')}",
+            f"Effective spectrum intensity cutoff: {self.run_context.get('effective_intensity_cutoff', '')}",
             f"Precursor source row: {self.run_context.get('precursor_source_row', '')}",
             f"Matched composition: {self.run_context.get('matched_composition', '')}",
             f"Original peak count: {self.run_context.get('original_row_count', 0)}",
